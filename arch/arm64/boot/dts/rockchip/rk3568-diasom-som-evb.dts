@@ -762,6 +762,7 @@
 
 &rknpu {
 	rknpu-supply = <&vdd_npu>;
+	rockchip,iommu-page-tables-in-dma32;
 	status = "okay";
 };
 

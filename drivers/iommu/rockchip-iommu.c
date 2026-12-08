@@ -100,6 +100,7 @@ struct rk_iommu_domain {
 	struct list_head iommus;
 	u32 *dt; /* page directory table */
 	dma_addr_t dt_dma;
+	gfp_t gfp_flags; /* alloc flags for page tables (DMA32 for some masters) */
 	spinlock_t iommus_lock; /* lock for iommus list */
 	spinlock_t dt_lock; /* lock for modifying page directory table */
 	bool shootdown_entire;
@@ -894,7 +895,7 @@ static u32 *rk_dte_get_page_table(struct rk_iommu_domain *rk_domain,
 	if (rk_dte_is_pt_valid(dte))
 		goto done;
 
-	page_table = iommu_alloc_page(GFP_ATOMIC | rk_ops->gfp_flags);
+	page_table = iommu_alloc_page(GFP_ATOMIC | (rk_domain->gfp_flags & GFP_DMA32));
 	if (!page_table)
 		return ERR_PTR(-ENOMEM);
 
@@ -1418,7 +1419,11 @@ static struct iommu_domain *rk_iommu_domain_alloc_paging(struct device *dev)
 	 * Each level1 (dt) and level2 (pt) table has 1024 4-byte entries.
 	 * Allocate one 4 KiB page for each table.
 	 */
-	rk_domain->dt = iommu_alloc_page(GFP_KERNEL | rk_ops->gfp_flags);
+	rk_domain->gfp_flags = GFP_KERNEL;
+	if (dev && device_property_read_bool(dev, "rockchip,iommu-page-tables-in-dma32"))
+		rk_domain->gfp_flags |= GFP_DMA32;
+
+	rk_domain->dt = iommu_alloc_page(rk_domain->gfp_flags);
 	if (!rk_domain->dt)
 		goto err_free_domain;
 
