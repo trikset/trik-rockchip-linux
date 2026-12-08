@@ -131,8 +131,9 @@
 		interrupt-parent = <&gpio0>;
 		interrupts = <RK_PA3 IRQ_TYPE_LEVEL_LOW>;
 		pinctrl-names = "default";
-		pinctrl-0 = <&pmic_int &pmic_som_pins>;
+		pinctrl-0 = <&pmic_pins &pmic_som_pins>;
 		rockchip,system-power-controller;
+		rockchip,shutdown-priority = <100>;
 		#clock-cells = <1>;
 		clock-output-names = "rk808-clkout1", "rk808-clkout2";
 		vcc1-supply = <&vcc3v3_sys>;

@@ -1093,6 +1093,29 @@ static int rk817_shutdown(struct rk808 *rk808)
 			   RK817_RTC_INT_REG,
 			   (0x3 << 2), (0x0 << 2));
 
+	/*
+	 * Plain "reboot" (no command string, cmd == NULL) leaves need_reg_reset
+	 * unset.  The register-only reset path in rk8xx_apply_reg_reset_config()
+	 * only programs RK817_RST_FUNC_REG and relies on an external
+	 * PMIC_RST/SLEEP pin toggle that is not driven on this board, so on its
+	 * own it never actually restarts the system.  For such a reboot issue a
+	 * full PMIC reset (DEV_RST) over I2C so the SoC is really reset;
+	 * otherwise only PSCI is left and the board hangs.
+	 *
+	 * Commanded reboots (bootloader/recovery/...) set need_reg_reset and keep
+	 * using the register-only ("deferred") reset, whose semantics are left
+	 * unchanged.  It can be made functional later once the RST/SLEEP pin
+	 * between the SoC and PMIC is driven.
+	 */
+	if (system_state == SYSTEM_RESTART) {
+		if (!rk808->need_reg_reset)
+			ret = regmap_update_bits(rk808->regmap, RK817_SYS_CFG(3),
+						 DEV_RST, DEV_RST);
+		if (ret)
+			dev_err(&rk808->i2c->dev, "Failed to restart device!\n");
+		return ret;
+	}
+
 	if (system_state != SYSTEM_POWER_OFF)
 		return ret;
 
@@ -1262,7 +1285,7 @@ static void rk808_syscore_shutdown(void)
 			continue;
 		}
 
-		if (entry->rk808->shutdown) {
+		if (!entry->rk808->shutdown) {
 			pr_warn("RK808: No shutdown function for PMIC variant 0x%lx\n",
 				entry->rk808->variant);
 			continue;
