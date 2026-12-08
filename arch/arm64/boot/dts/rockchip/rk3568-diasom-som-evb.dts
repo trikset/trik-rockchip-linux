@@ -29,7 +29,7 @@
 		pwms = <&pwm5 0 25000 0>;
 		brightness-levels = <0 255>;
 		num-interpolated-steps = <256>;
-		default-brightness-level = <255>;
+		default-brightness-level = <256>;
 	};
 
 	clk25m: clk25m {
@@ -82,6 +82,17 @@
 		regulator-boot-on;
 		regulator-min-microvolt = <1800000>;
 		regulator-max-microvolt = <1800000>;
+		vin-supply = <&vcc3v3_sys>;
+	};
+
+	vcc_dsi_pwren: vcc-dsi-pwren-regulator {
+		compatible = "regulator-fixed";
+		enable-active-high;
+		gpio = <&gpio0 RK_PC5 GPIO_ACTIVE_HIGH>;
+		regulator-name = "vcc_dsi_pwren";
+		regulator-min-microvolt = <2800000>;
+		regulator-max-microvolt = <2800000>;
+		startup-delay-us = <20000>;
 		vin-supply = <&vcc3v3_sys>;
 	};
 
@@ -689,16 +700,17 @@
 
 &dsi0 {
 	status = "okay";
+	rockchip,lane-rate = <700>;
 
 	panel@0 {
 		pinctrl-names = "default";
 		pinctrl-0 = <&dsi_pins>;
-		compatible = "elida,kd50t048a", "sitronix,st7701";
+		compatible = "tdo,tl050", "sitronix,st7701";
 		reg = <0>;
 		backlight = <&backlight>;
-		reset-gpios = <&gpio0 RK_PB6 GPIO_ACTIVE_LOW>;
+		reset-gpios = <&gpio0 RK_PB6 GPIO_ACTIVE_HIGH>;
 		enable-gpios = <&gpio0 RK_PC5 GPIO_ACTIVE_HIGH>;
-		VCC-supply = <&vcc3v3_sys>;
+		VCC-supply = <&vcc_dsi_pwren>;
 		IOVCC-supply = <&vcc1v8_sys>;
 
 		ports {
