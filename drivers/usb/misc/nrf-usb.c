@@ -6,10 +6,10 @@
  *   VID 0x2FE9  PID 0x0100
  *
  * The device exposes:
- *   ISO  IN  0x88  — isochronous telemetry stream (poll + read)
+ *   ISO  IN  0x88  — isochronous telemetry stream
  *   INT  OUT 0x02  — low-latency command channel (write)
  *   BULK OUT       — bulk command channel (ioctl NRF_IO_BULK)
- *   BULK IN        — telemetry fallback when no ISO endpoint is present
+ *   BULK IN        — command replies, or telemetry on bulk-only firmware
  *
  * The kernel <-> userspace ABI (structs and ioctls) is defined in
  * <linux/nrf-usb.h> (include/uapi/linux/nrf-usb.h) — the same header is
@@ -27,6 +27,7 @@
 #include <linux/poll.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
+#include <linux/unaligned.h>
 #include <linux/usb.h>
 
 #include <linux/nrf-usb.h> /* UAPI: structs, ioctls, constants */
@@ -38,6 +39,8 @@
 #define NRF_MAX_POOL_SIZE	64
 #define NRF_MAX_RINGBUF_DEPTH	256
 #define NRF_IO_TIMEOUT		5000	/* ms, synchronizing transfers */
+#define NRF_WIRE_HEADER_SIZE	6
+#define NRF_WIRE_LENGTH_OFFSET	4
 
 /* Defaults, tunable via module parameters (taken at probe time). */
 #define NRF_ISO_PACKETS_DEFAULT		4
@@ -46,7 +49,7 @@
 
 static int nrf_packets_per_urb = NRF_ISO_PACKETS_DEFAULT;
 module_param(nrf_packets_per_urb, int, 0644);
-MODULE_PARM_DESC(nrf_packets_per_urb, "packets per ISO/telemetry URB");
+MODULE_PARM_DESC(nrf_packets_per_urb, "packets per ISO URB");
 
 static int nrf_pool_size = NRF_POOL_SIZE_DEFAULT;
 module_param(nrf_pool_size, int, 0644);
@@ -73,20 +76,21 @@ struct nrf_device {
 	unsigned int		bulk_in_pipe;
 	unsigned int		bulk_out_pipe;
 
-	/* Maximum packet size of the receive endpoint. */
-	unsigned int		rx_maxp;
-
-	/* Number of packets embedded in each receive URB. */
-	unsigned int		packets_per_urb;
-	unsigned int		pool_size;
+	unsigned int		iso_maxp;
+	unsigned int		iso_interval;
+	unsigned int		bulk_maxp;
 	unsigned int		ringbuf_depth;
 
-	/* Receive (telemetry) URB pool. */
+	/* ISO URB pool and one bulk IN URB, when present. */
 	unsigned int		rx_pool_size;
 	struct urb		**rx_pool;
-	void			**rx_bufs;
 
-	/* Fixed-slot ring buffer of telemetry frames. */
+	/* Bulk reassembly state, accessed only by the single bulk URB. */
+	u8			bulk_frame[NRF_TELEMETRY_SIZE];
+	unsigned int		bulk_used;
+	unsigned int		bulk_size;
+
+	/* Fixed-slot ring buffer of complete frames, shared by both IN pipes. */
 	uint8_t			*ringbuf;
 	uint8_t			*ringbuf_len;
 	unsigned int		ringbuf_head;
@@ -100,7 +104,7 @@ struct nrf_device {
 	 * disconnect.
 	 */
 	struct mutex		io_mutex;
-	unsigned long		disconnected:1;
+	bool			disconnected;
 	struct kref		kref;
 };
 
@@ -121,13 +125,10 @@ static void nrf_delete(struct kref *kref)
 
 	nrf_kill_rx_pool(dev);
 
-	for (i = 0; i < dev->rx_pool_size; i++) {
+	for (i = 0; i < dev->rx_pool_size; i++)
 		usb_free_urb(dev->rx_pool[i]);
-		kfree(dev->rx_bufs[i]);
-	}
 
 	kfree(dev->rx_pool);
-	kfree(dev->rx_bufs);
 	kfree(dev->ringbuf);
 	kfree(dev->ringbuf_len);
 	usb_put_intf(dev->interface);
@@ -139,25 +140,18 @@ static void nrf_delete(struct kref *kref)
 /* Telemetry ring buffer                                              */
 /* ------------------------------------------------------------------ */
 
-static void nrf_ringbuf_put(struct nrf_device *dev, const uint8_t *data, size_t len)
+static void nrf_ringbuf_put_locked(struct nrf_device *dev, const u8 *data,
+				   size_t len)
 {
-	unsigned long flags;
 	unsigned int slot;
 
-	spin_lock_irqsave(&dev->ringbuf_lock, flags);
-
 	slot = dev->ringbuf_head * NRF_TELEMETRY_SIZE;
-	len = min_t(size_t, len, NRF_TELEMETRY_SIZE);
 	memcpy(dev->ringbuf + slot, data, len);
 	dev->ringbuf_len[dev->ringbuf_head] = len;
 
 	dev->ringbuf_head = (dev->ringbuf_head + 1) % dev->ringbuf_depth;
 	if (dev->ringbuf_head == dev->ringbuf_tail)
 		dev->ringbuf_tail = (dev->ringbuf_tail + 1) % dev->ringbuf_depth;
-
-	spin_unlock_irqrestore(&dev->ringbuf_lock, flags);
-
-	wake_up_interruptible(&dev->ringbuf_wait);
 }
 
 static bool nrf_ringbuf_avail(struct nrf_device *dev)
@@ -172,44 +166,100 @@ static bool nrf_ringbuf_avail(struct nrf_device *dev)
 	return avail;
 }
 
-/* Returns the length of the dequeued frame, 0 if the buffer is empty. */
-static size_t nrf_ringbuf_get(struct nrf_device *dev, uint8_t *out)
+/* Bulk URBs read one USB packet: a full-size packet can be the whole frame
+ * or just its beginning. Use the wire length, not the URB boundary.
+ */
+static bool nrf_bulk_receive_locked(struct nrf_device *dev, const u8 *buf,
+				    unsigned int len)
 {
-	unsigned long flags;
-	size_t len = 0;
+	unsigned int remaining = len;
+	bool queued = false;
 
-	spin_lock_irqsave(&dev->ringbuf_lock, flags);
+	while (remaining) {
+		unsigned int target = dev->bulk_size ?: NRF_WIRE_HEADER_SIZE;
+		unsigned int chunk = min(remaining, target - dev->bulk_used);
 
-	if (dev->ringbuf_tail != dev->ringbuf_head) {
-		unsigned int slot = dev->ringbuf_tail * NRF_TELEMETRY_SIZE;
+		if (target <= NRF_TELEMETRY_SIZE)
+			memcpy(dev->bulk_frame + dev->bulk_used, buf, chunk);
+		dev->bulk_used += chunk;
+		buf += chunk;
+		remaining -= chunk;
 
-		len = dev->ringbuf_len[dev->ringbuf_tail];
-		memcpy(out, dev->ringbuf + slot, len);
-		dev->ringbuf_tail = (dev->ringbuf_tail + 1) % dev->ringbuf_depth;
+		if (dev->bulk_used != target)
+			continue;
+		if (!dev->bulk_size) {
+			const u8 *length = dev->bulk_frame + NRF_WIRE_LENGTH_OFFSET;
+
+			dev->bulk_size = NRF_WIRE_HEADER_SIZE + get_unaligned_le16(length);
+		}
+		if (dev->bulk_used != dev->bulk_size)
+			continue;
+		if (dev->bulk_size <= NRF_TELEMETRY_SIZE) {
+			nrf_ringbuf_put_locked(dev, dev->bulk_frame, dev->bulk_size);
+			queued = true;
+		}
+		dev->bulk_used = 0;
+		dev->bulk_size = 0;
 	}
-
-	spin_unlock_irqrestore(&dev->ringbuf_lock, flags);
-
-	return len;
+	/* A short packet ends the device transfer. Discard incomplete frames. */
+	if (len < dev->bulk_maxp) {
+		dev->bulk_used = 0;
+		dev->bulk_size = 0;
+	}
+	return queued;
 }
 
 /* ------------------------------------------------------------------ */
-/* Receive path (ISO IN, or bulk IN as a fallback)                    */
+/* Receive path (ISO IN and bulk IN)                                  */
 /* ------------------------------------------------------------------ */
 
 static void nrf_rx_complete(struct urb *urb)
 {
 	struct nrf_device *dev = urb->context;
-
-	if (urb->status == 0 && urb->actual_length > 0)
-		nrf_ringbuf_put(dev, urb->transfer_buffer, urb->actual_length);
+	const u8 *buf = urb->transfer_buffer;
+	unsigned long flags;
+	bool queued = false;
+	int i, ret;
 
 	/* Disconnect path kills all URBs; do not resubmit after that. */
 	if (urb->status == -ENOENT || urb->status == -ECONNRESET ||
 	    urb->status == -ESHUTDOWN)
 		return;
 
-	usb_submit_urb(urb, GFP_ATOMIC);
+	if (urb->status == 0) {
+		spin_lock_irqsave(&dev->ringbuf_lock, flags);
+		if (usb_pipeisoc(urb->pipe)) {
+			for (i = 0; i < urb->number_of_packets; i++) {
+				const struct usb_iso_packet_descriptor *pkt =
+					&urb->iso_frame_desc[i];
+
+				if (pkt->status || !pkt->actual_length ||
+				    pkt->actual_length > pkt->length ||
+				    pkt->actual_length > NRF_TELEMETRY_SIZE)
+					continue;
+				nrf_ringbuf_put_locked(dev, buf + pkt->offset,
+						       pkt->actual_length);
+				queued = true;
+			}
+		} else {
+			queued = nrf_bulk_receive_locked(dev, buf, urb->actual_length);
+		}
+		spin_unlock_irqrestore(&dev->ringbuf_lock, flags);
+	} else if (usb_pipebulk(urb->pipe)) {
+		dev->bulk_used = 0;
+		dev->bulk_size = 0;
+	}
+
+	if (urb->status == -EPIPE) {
+		dev_warn_ratelimited(&dev->interface->dev, "IN endpoint stalled\n");
+	} else {
+		ret = usb_submit_urb(urb, GFP_ATOMIC);
+		if (ret && ret != -EPERM && ret != -ENODEV)
+			dev_warn_ratelimited(&dev->interface->dev,
+					     "cannot resubmit IN URB: %d\n", ret);
+	}
+	if (queued)
+		wake_up_interruptible(&dev->ringbuf_wait);
 }
 
 static int nrf_submit_rx_pool(struct nrf_device *dev)
@@ -219,7 +269,7 @@ static int nrf_submit_rx_pool(struct nrf_device *dev)
 
 	for (i = 0; i < dev->rx_pool_size; i++) {
 		ret = usb_submit_urb(dev->rx_pool[i], GFP_KERNEL);
-		if (ret && ret != -EPERM && ret != -ENODEV)
+		if (ret)
 			return ret;
 	}
 
@@ -263,44 +313,47 @@ static int nrf_release(struct inode *inode, struct file *file)
 	return 0;
 }
 
-static ssize_t nrf_read(struct file *file, char __user *buf,
-			size_t count, loff_t *ppos)
+static long nrf_read_batch(struct file *file, void __user *out)
 {
 	struct nrf_device *dev = file->private_data;
-	uint8_t frame[NRF_TELEMETRY_SIZE];
-	size_t len;
+	struct nrf_batch batch = {};
+	unsigned long flags;
 	int ret;
 
-	if (!dev || count == 0)
-		return 0;
+	/* Drain queued frames before reporting disconnect. */
+	for (;;) {
+		bool disconnected;
 
-	/*
-	 * Deliver already received data without blocking, even if the device
-	 * is being unplugged right now — no reason to drop telemetry that is
-	 * already in the ring buffer.
-	 */
-	if (!nrf_ringbuf_avail(dev)) {
-		if (dev->disconnected)
+		spin_lock_irqsave(&dev->ringbuf_lock, flags);
+		while (batch.count < ARRAY_SIZE(batch.frames) &&
+		       dev->ringbuf_tail != dev->ringbuf_head) {
+			struct nrf_batch_frame *frame = &batch.frames[batch.count++];
+			unsigned int tail = dev->ringbuf_tail;
+
+			frame->length = dev->ringbuf_len[tail];
+			memcpy(frame->data, dev->ringbuf + tail * NRF_TELEMETRY_SIZE,
+			       frame->length);
+			dev->ringbuf_tail = (tail + 1) % dev->ringbuf_depth;
+		}
+		disconnected = dev->disconnected;
+		spin_unlock_irqrestore(&dev->ringbuf_lock, flags);
+		if (batch.count)
+			break;
+		if (disconnected)
 			return -ENODEV;
-
 		if (file->f_flags & O_NONBLOCK)
 			return -EAGAIN;
 
 		ret = wait_event_interruptible(dev->ringbuf_wait,
-				dev->disconnected || nrf_ringbuf_avail(dev));
-		if (ret < 0)
+				READ_ONCE(dev->disconnected) || nrf_ringbuf_avail(dev));
+		if (ret)
 			return ret;
-
-		if (dev->disconnected && !nrf_ringbuf_avail(dev))
-			return -ENODEV;
 	}
 
-	len = nrf_ringbuf_get(dev, frame);
-	len = min(len, count);
-	if (copy_to_user(buf, frame, len))
+	if (copy_to_user(out, &batch, offsetof(struct nrf_batch, frames) +
+			 batch.count * sizeof(batch.frames[0])))
 		return -EFAULT;
-
-	return len;
+	return 0;
 }
 
 static __poll_t nrf_poll(struct file *file, struct poll_table_struct *wait)
@@ -319,7 +372,7 @@ static __poll_t nrf_poll(struct file *file, struct poll_table_struct *wait)
 	/* Writes are always allowed from the driver's point of view. */
 	mask |= EPOLLOUT | EPOLLWRNORM;
 
-	if (dev->disconnected)
+	if (READ_ONCE(dev->disconnected))
 		mask |= EPOLLERR | EPOLLHUP;
 
 	return mask;
@@ -401,6 +454,8 @@ static long nrf_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		return -ENODEV;
 
 	switch (cmd) {
+	case NRF_IO_READ_BATCH:
+		return nrf_read_batch(file, uarg);
 	case NRF_IO_CTRL: {
 		struct nrf_ctrl ctrl;
 		void *buf = NULL;
@@ -491,7 +546,6 @@ static long nrf_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 
 static const struct file_operations nrf_fops = {
 	.owner		= THIS_MODULE,
-	.read		= nrf_read,
 	.write		= nrf_write,
 	.open		= nrf_open,
 	.release	= nrf_release,
@@ -543,12 +597,15 @@ static int nrf_find_endpoints(struct nrf_device *dev)
 	if (ep_iso_in) {
 		dev->iso_pipe = usb_rcvisocpipe(dev->udev,
 						ep_iso_in->bEndpointAddress);
-		dev->rx_maxp = usb_endpoint_maxp(ep_iso_in);
-	} else if (ep_bulk_in) {
+		dev->iso_maxp = usb_endpoint_maxp(ep_iso_in);
+		dev->iso_interval = 1U << (clamp_val(ep_iso_in->bInterval, 1, 16) - 1);
+	}
+	if (ep_bulk_in) {
 		dev->bulk_in_pipe = usb_rcvbulkpipe(dev->udev,
 						    ep_bulk_in->bEndpointAddress);
-		dev->rx_maxp = usb_endpoint_maxp(ep_bulk_in);
-	} else {
+		dev->bulk_maxp = usb_endpoint_maxp(ep_bulk_in);
+	}
+	if (!dev->iso_pipe && !dev->bulk_in_pipe) {
 		dev_err(&interface->dev,
 			"no ISO IN or bulk IN telemetry endpoint found\n");
 		return -ENODEV;
@@ -570,72 +627,51 @@ static int nrf_find_endpoints(struct nrf_device *dev)
 	return 0;
 }
 
-/* Allocates and submits the receive URB pool (ISO, or bulk-IN fallback). */
+/* Allocate all URBs before submitting any. One bulk URB keeps the
+ * per-endpoint reassembler in packet order.
+ */
 static int nrf_setup_rx_pool(struct nrf_device *dev)
 {
+	unsigned int iso_pkts = clamp(nrf_packets_per_urb, 1, NRF_MAX_PACKETS_PER_URB);
+	unsigned int iso_urbs = dev->iso_pipe ? clamp(nrf_pool_size, 1, NRF_MAX_POOL_SIZE) : 0;
+	unsigned int total = iso_urbs + !!dev->bulk_in_pipe;
 	unsigned int i;
-	int ret;
 
-	dev->packets_per_urb = clamp(nrf_packets_per_urb, 1, NRF_MAX_PACKETS_PER_URB);
-	dev->pool_size = clamp(nrf_pool_size, 1, NRF_MAX_POOL_SIZE);
-	dev->rx_pool_size = dev->pool_size;
-
-	dev->rx_pool = kcalloc(dev->rx_pool_size, sizeof(*dev->rx_pool),
-			       GFP_KERNEL);
+	dev->rx_pool = kcalloc(total, sizeof(*dev->rx_pool), GFP_KERNEL);
 	if (!dev->rx_pool)
 		return -ENOMEM;
 
-	dev->rx_bufs = kcalloc(dev->rx_pool_size, sizeof(*dev->rx_bufs),
-			       GFP_KERNEL);
-	if (!dev->rx_bufs)
-		return -ENOMEM;
+	for (i = 0; i < total; i++) {
+		bool iso = i < iso_urbs;
+		unsigned int packets = iso ? iso_pkts : 0;
+		unsigned int size = iso ? dev->iso_maxp * packets : dev->bulk_maxp;
+		struct urb *urb;
+		void *buf;
+		unsigned int p;
 
-	for (i = 0; i < dev->rx_pool_size; i++) {
-		size_t buf_size = (size_t)dev->rx_maxp * dev->packets_per_urb;
-
-		dev->rx_bufs[i] = kzalloc(buf_size, GFP_KERNEL);
-		if (!dev->rx_bufs[i])
+		urb = usb_alloc_urb(packets, GFP_KERNEL);
+		if (!urb)
 			return -ENOMEM;
+		dev->rx_pool[dev->rx_pool_size++] = urb;
+		buf = kmalloc(size, GFP_KERNEL);
+		if (!buf)
+			return -ENOMEM;
+		usb_fill_bulk_urb(urb, dev->udev, iso ? dev->iso_pipe : dev->bulk_in_pipe,
+				  buf, size, nrf_rx_complete, dev);
+		urb->transfer_flags = URB_FREE_BUFFER;
+		if (!iso)
+			continue;
 
-		if (dev->iso_pipe) {
-			int p;
-
-			dev->rx_pool[i] = usb_alloc_urb(dev->packets_per_urb,
-							GFP_KERNEL);
-			if (!dev->rx_pool[i])
-				return -ENOMEM;
-
-			usb_fill_bulk_urb(dev->rx_pool[i], dev->udev,
-					  dev->iso_pipe,
-					  dev->rx_bufs[i], buf_size,
-					  nrf_rx_complete, dev);
-			dev->rx_pool[i]->number_of_packets =
-				dev->packets_per_urb;
-			dev->rx_pool[i]->transfer_flags |= URB_ISO_ASAP;
-			dev->rx_pool[i]->interval = 1;
-			for (p = 0; p < dev->packets_per_urb; p++) {
-				dev->rx_pool[i]->iso_frame_desc[p].offset =
-					p * dev->rx_maxp;
-				dev->rx_pool[i]->iso_frame_desc[p].length =
-					dev->rx_maxp;
-			}
-		} else {
-			dev->rx_pool[i] = usb_alloc_urb(0, GFP_KERNEL);
-			if (!dev->rx_pool[i])
-				return -ENOMEM;
-
-			usb_fill_bulk_urb(dev->rx_pool[i], dev->udev,
-					  dev->bulk_in_pipe,
-					  dev->rx_bufs[i], buf_size,
-					  nrf_rx_complete, dev);
+		urb->number_of_packets = packets;
+		urb->transfer_flags |= URB_ISO_ASAP;
+		urb->interval = dev->iso_interval;
+		for (p = 0; p < packets; p++) {
+			urb->iso_frame_desc[p].offset = p * dev->iso_maxp;
+			urb->iso_frame_desc[p].length = dev->iso_maxp;
 		}
 	}
 
-	ret = nrf_submit_rx_pool(dev);
-	if (ret)
-		return ret;
-
-	return 0;
+	return nrf_submit_rx_pool(dev);
 }
 
 static int nrf_probe(struct usb_interface *interface,
@@ -676,7 +712,8 @@ static int nrf_probe(struct usb_interface *interface,
 
 	dev->udev = usb_get_dev(udev);
 	dev->interface = usb_get_intf(interface);
-	dev->ringbuf_depth = clamp(nrf_ringbuf_depth, 2, NRF_MAX_RINGBUF_DEPTH);
+	/* Reserve one extra slot to distinguish full from empty. */
+	dev->ringbuf_depth = clamp(nrf_ringbuf_depth, 2, NRF_MAX_RINGBUF_DEPTH) + 1;
 
 	dev->ringbuf = kmalloc_array(dev->ringbuf_depth, NRF_TELEMETRY_SIZE,
 				     GFP_KERNEL);
@@ -701,18 +738,19 @@ static int nrf_probe(struct usb_interface *interface,
 		goto error;
 
 	usb_set_intfdata(interface, dev);
-
 	ret = usb_register_dev(interface, &nrf_class);
 	if (ret) {
+		usb_set_intfdata(interface, NULL);
 		dev_err(&interface->dev, "usb_register_dev failed: %d\n", ret);
 		goto error;
 	}
 
 	dev_info(&interface->dev,
 		 "nRF52833: telemetry via %s, commands via %s%s\n",
+		 dev->iso_pipe && dev->bulk_in_pipe ? "ISO IN + bulk IN" :
 		 dev->iso_pipe ? "ISO IN" : "bulk IN",
-		 dev->int_pipe ? "interrupt OUT" : "",
-		 dev->bulk_out_pipe ? " + bulk OUT" : "");
+		 dev->int_pipe ? "interrupt OUT" : "bulk OUT",
+		 dev->int_pipe && dev->bulk_out_pipe ? " + bulk OUT" : "");
 
 	return 0;
 
@@ -724,8 +762,10 @@ error:
 static void nrf_disconnect(struct usb_interface *interface)
 {
 	struct nrf_device *dev = usb_get_intfdata(interface);
+	unsigned long flags;
 
 	usb_deregister_dev(interface, &nrf_class);
+	usb_set_intfdata(interface, NULL);
 
 	if (!dev)
 		return;
@@ -733,10 +773,12 @@ static void nrf_disconnect(struct usb_interface *interface)
 	dev_info(&interface->dev, "nRF52833 disconnected\n");
 
 	mutex_lock(&dev->io_mutex);
-	dev->disconnected = 1;
-	mutex_unlock(&dev->io_mutex);
-
+	/* Stop frame producers before readers can observe end of stream. */
 	nrf_kill_rx_pool(dev);
+	spin_lock_irqsave(&dev->ringbuf_lock, flags);
+	WRITE_ONCE(dev->disconnected, true);
+	spin_unlock_irqrestore(&dev->ringbuf_lock, flags);
+	mutex_unlock(&dev->io_mutex);
 
 	wake_up_interruptible(&dev->ringbuf_wait);
 	kref_put(&dev->kref, nrf_delete);
